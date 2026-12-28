@@ -9,6 +9,7 @@ enum Page: Hashable {
 
 struct ContentView: View {
     @Environment(AppModel.self) private var model
+    @Environment(MonitorModel.self) private var monitor
     @State private var confirmDelete = false
 
     var body: some View {
@@ -34,6 +35,7 @@ struct ContentView: View {
             }
         }
         .task { await model.scan() }
+        .onChange(of: model.cleared) { Task { await monitor.remeasure() } }
         .sheet(isPresented: $confirmDelete) { DeleteSheet().environment(model) }
         .overlay {
             if model.working {

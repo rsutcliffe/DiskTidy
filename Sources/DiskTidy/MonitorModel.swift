@@ -85,6 +85,12 @@ final class MonitorModel {
         await task.value
     }
 
+    /// Measures afresh: a measurement already running may have read what has since been removed.
+    func remeasure() async {
+        await measureTask?.value
+        await measure()
+    }
+
     private func use(_ snapshots: [Snapshot]) async {
         history = snapshots
         let paths = Array(snapshots.last?.sizes.keys ?? [:].keys)

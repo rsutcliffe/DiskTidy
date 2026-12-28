@@ -525,3 +525,17 @@ final class DiskTidyCoreTests: XCTestCase {
         XCTAssertEqual(cost(.dockerVolumes, .backupFirst), .lost)
     }
 }
+
+final class RemainingItemsTests: XCTestCase {
+    private func item(_ id: String) -> CleanupItem {
+        CleanupItem(id: id, category: .simulator, title: id, paths: [id], sizeBytes: 1,
+                    lastAccessed: nil, lastModified: nil, contents: "", whySafe: "",
+                    safety: .checkFirst, location: id)
+    }
+
+    func testRemovedItemsLeaveTheListAtOnce() {
+        let items = ["/d/A", "/d/A#cache", "/d/AB", "/d/B#cache"].map(item)
+        let left = Rescan.remaining(items, after: ["/d/A", "/d/B#cache"])
+        XCTAssertEqual(left.map(\.id), ["/d/AB"])
+    }
+}

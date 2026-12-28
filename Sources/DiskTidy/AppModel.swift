@@ -34,6 +34,8 @@ final class AppModel {
     var worktrees: [WorktreeReport] = []
     var selection: Set<String> = []
     var scanning = false
+    /// Counts actions that removed something, so the folder sizes are measured again.
+    var cleared = 0
     var working = false
     var dockerStatus: DockerScanner.Status = .notInstalled
     var log: [String] = []
@@ -334,7 +336,12 @@ final class AppModel {
             toast = Toast(message: lines.joined(separator: "\n"), isError: !r.failures.isEmpty,
                           stays: !r.failures.isEmpty || movedSessionData, folder: r.backupFolder)
             selection.subtract(done)
+            // Drop them now: the full rescan takes a while, and they must not be offered again meanwhile.
+            items = Rescan.remaining(items, after: done)
+            if !done.isEmpty { cleared += 1 }
         }
+        // A scan that started during the action has old figures, so let it end and then scan afresh.
+        await scanTask?.value
         await scan()
     }
 

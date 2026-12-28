@@ -2,6 +2,11 @@ import Foundation
 
 /// The items an action must check again, without walking everything else.
 public enum Rescan {
+    /// What is left of a list once those items are gone. Erasing a simulator takes its wallpaper cache with it.
+    public static func remaining(_ items: [CleanupItem], after done: Set<String>) -> [CleanupItem] {
+        items.filter { item in !done.contains(item.id) && !done.contains { item.id.hasPrefix($0 + "#") } }
+    }
+
     public static func current(for chosen: [CleanupItem], home: String = NSHomeDirectory(),
                                rules: TranscriptRules = TranscriptRules(),
                                docker: DockerScanner = DockerScanner()) -> [CleanupItem] {
