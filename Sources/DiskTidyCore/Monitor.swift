@@ -145,9 +145,35 @@ public enum Monitor {
     public static func append(_ snapshot: Snapshot, to file: String) -> [Snapshot] {
         let cutoff = snapshot.date.addingTimeInterval(-keepDays * 86400)
         let history = load(file).filter { $0.date >= cutoff } + [snapshot]
+        save(history, to: file)
+        return history
+    }
+
+    /// Takes removed items off the newest record, so growth is right without measuring again.
+    /// The record keeps its date, so the next hourly check still happens on time.
+    @discardableResult
+    public static func forget(_ removed: [CleanupItem], in file: String) -> [Snapshot] {
+        var history = load(file)
+        guard var last = history.popLast() else { return [] }
+        for item in removed {
+            last.items?[item.id] = nil
+            // An item spread over several measured folders has no size per folder: the hourly check corrects those.
+            for (folder, size) in last.sizes where !item.paths.isEmpty {
+                if item.paths.allSatisfy({ $0 == folder || $0.hasPrefix(folder + "/") }) {
+                    last.sizes[folder] = max(0, size - item.sizeBytes)
+                } else if item.paths.contains(where: { folder.hasPrefix($0 + "/") }) {
+                    last.sizes[folder] = 0
+                }
+            }
+        }
+        history.append(last)
+        save(history, to: file)
+        return history
+    }
+
+    private static func save(_ history: [Snapshot], to file: String) {
         try? FileManager.default.createDirectory(atPath: (file as NSString).deletingLastPathComponent,
                                                  withIntermediateDirectories: true)
         try? JSONEncoder().encode(history).write(to: URL(fileURLWithPath: file), options: .atomic)
-        return history
     }
 }

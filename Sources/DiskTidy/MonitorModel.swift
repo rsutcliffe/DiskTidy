@@ -85,10 +85,15 @@ final class MonitorModel {
         await task.value
     }
 
-    /// Measures afresh: a measurement already running may have read what has since been removed.
-    func remeasure() async {
-        await measureTask?.value
-        await measure()
+    /// Brings the folder figures up to date after a removal. A measurement already running may have
+    /// read what has since gone, so that case measures again.
+    func forget(_ removed: [CleanupItem]) async {
+        if let running = measureTask {
+            await running.value
+            await measure()
+        } else {
+            await use(Monitor.forget(removed, in: Monitor.historyFile()))
+        }
     }
 
     private func use(_ snapshots: [Snapshot]) async {

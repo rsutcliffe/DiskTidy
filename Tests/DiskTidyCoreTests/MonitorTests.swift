@@ -129,6 +129,18 @@ final class MonitorTests: XCTestCase {
         XCTAssertEqual(Monitor.load(file), h)
     }
 
+    func testRemovedItemsComeOffTheNewestRecord() {
+        let file = home + "/history.json", gb: Int64 = 1 << 30, now = Date()
+        Monitor.append(Snapshot(date: now - 7200, free: 0, sizes: ["/d": gb, "/e": gb]), to: file)
+        Monitor.append(Snapshot(date: now, free: 0, sizes: ["/d": 5 * gb, "/e": 3 * gb]), to: file)
+        let removed = CleanupItem(id: "/d/x", category: .xcodeData, title: "t", paths: ["/d/x"], sizeBytes: 4 * gb,
+                                  lastAccessed: nil, lastModified: nil, contents: "", whySafe: "", safety: .safe, location: "/d")
+        let h = Monitor.forget([removed], in: file)
+        XCTAssertEqual(h.last?.sizes, ["/d": gb, "/e": 3 * gb])
+        XCTAssertEqual(h.last?.date, Monitor.load(file).last?.date)
+        XCTAssertEqual(Monitor.growth(h, window: 86400).map(\.path), ["/e"])
+    }
+
     func testAlerts() {
         let gb: Int64 = 1_000_000_000
         XCTAssertEqual(Monitor.alerts(free: 100 * gb, previous: nil, anchor: nil).messages, [])

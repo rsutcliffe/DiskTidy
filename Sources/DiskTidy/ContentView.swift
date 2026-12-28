@@ -35,7 +35,7 @@ struct ContentView: View {
             }
         }
         .task { await model.scan() }
-        .onChange(of: model.cleared) { Task { await monitor.remeasure() } }
+        .onChange(of: model.cleared) { Task { await monitor.forget(model.removed) } }
         .sheet(isPresented: $confirmDelete) { DeleteSheet().environment(model) }
         .overlay {
             if model.working {
