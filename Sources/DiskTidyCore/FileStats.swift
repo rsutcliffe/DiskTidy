@@ -68,6 +68,7 @@ public enum FileStats {
             if !isDir, u.newestAccess.map({ a > $0 }) ?? true { u.newestAccess = a }
             if u.newestModify.map({ m > $0 }) ?? true { u.newestModify = m }
         }
+        #if canImport(Darwin)
         guard let cPath = strdup(path) else { return u }
         defer { free(cPath) }
         var argv: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
@@ -89,6 +90,16 @@ public enum FileStats {
                 break
             }
         }
+        #else
+        // Swift's Glibc module has no fts, so walk with FileManager. Links are not followed.
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return u }
+        addStat(st)
+        guard st.st_mode & S_IFMT == S_IFDIR, let walk = FileManager.default.enumerator(atPath: path) else { return u }
+        while let name = walk.nextObject() as? String {
+            if lstat(path + "/" + name, &st) == 0 { addStat(st) }
+        }
+        #endif
         return u
     }
 

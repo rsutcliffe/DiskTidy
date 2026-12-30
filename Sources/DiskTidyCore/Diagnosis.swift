@@ -99,7 +99,7 @@ extension Monitor {
             }
             return Cause(itemID: item.id, message: message)
         }
-        return folder.map { Cause(itemID: nil, message: "\(($0.path as NSString).abbreviatingWithTildeInPath) grew by \(Format.bytes($0.delta)).") }
+        return folder.map { Cause(itemID: nil, message: "\(Format.tilde($0.path)) grew by \(Format.bytes($0.delta)).") }
     }
 
     /// Sizes of the items worth tracking. Claude Code transcripts are left out: reading them

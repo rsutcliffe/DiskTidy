@@ -18,10 +18,8 @@ jobs:
   linux:
     name: Linux (DiskTidyCore)
     runs-on: ubuntu-latest
+    container: swift:6.0
     steps:
       - uses: actions/checkout@v4
-      - uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.0"
       - name: Run DiskTidyCore tests
         run: swift test -j 4

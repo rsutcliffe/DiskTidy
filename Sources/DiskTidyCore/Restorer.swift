@@ -37,7 +37,7 @@ public struct BackupSet: Identifiable, Hashable, Sendable {
         self.folder = folder; self.date = date; self.files = files
         self.dockerImages = dockerImages; self.dockerVolumes = dockerVolumes
         self.richEntries = richEntries ?? (
-            files.map { BackupEntry(id: $0, title: ($0 as NSString).lastPathComponent, subtitle: ($0 as NSString).abbreviatingWithTildeInPath, sizeBytes: 0) }
+            files.map { BackupEntry(id: $0, title: ($0 as NSString).lastPathComponent, subtitle: Format.tilde($0), sizeBytes: 0) }
             + dockerImages.map { BackupEntry(id: "image:" + $0.file, title: "Docker image " + $0.title, subtitle: ($0.file as NSString).lastPathComponent, sizeBytes: 0) }
             + dockerVolumes.map { BackupEntry(id: "volume:" + $0.name, title: "Docker volume " + $0.name, subtitle: ($0.file as NSString).lastPathComponent, sizeBytes: 0) }
         )
@@ -129,7 +129,7 @@ public final class Restorer {
             let images = manifest.dockerImages.map { ($0.title, folder + "/docker-images/" + ($0.file as NSString).lastPathComponent) }
             let volumes = manifest.dockerVolumes.map { ($0.name, folder + "/docker-volumes/" + ($0.file as NSString).lastPathComponent) }
             let rich = manifest.files.map {
-                BackupEntry(id: $0.path, title: $0.title, subtitle: ($0.path as NSString).abbreviatingWithTildeInPath,
+                BackupEntry(id: $0.path, title: $0.title, subtitle: Format.tilde($0.path),
                             sizeBytes: $0.sizeBytes, sha256: $0.sha256, fileHashes: $0.fileHashes, archiveFile: $0.archiveFile)
             } + manifest.dockerImages.map { img in
                 let full = folder + "/docker-images/" + (img.file as NSString).lastPathComponent
@@ -162,7 +162,7 @@ public final class Restorer {
         let filesRoot = folder + "/files"
         let rich = files.map { p in
             BackupEntry(id: p, title: (p as NSString).lastPathComponent,
-                        subtitle: (p as NSString).abbreviatingWithTildeInPath,
+                        subtitle: Format.tilde(p),
                         sizeBytes: FileStats.usage(of: filesRoot + p).apparentBytes)
         } + images.map { title, path in
             BackupEntry(id: "image:" + path, title: "Docker image " + title,

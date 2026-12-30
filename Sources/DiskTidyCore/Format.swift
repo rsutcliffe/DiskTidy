@@ -1,6 +1,11 @@
 import Foundation
 
 public enum Format {
+    /// `~`-shortened path. NSString.abbreviatingWithTildeInPath does not exist on Linux.
+    public static func tilde(_ path: String, home: String = NSHomeDirectory()) -> String {
+        path == home || path.hasPrefix(home + "/") ? "~" + path.dropFirst(home.count) : path
+    }
+
     /// "9.24 GB", "234.0 MB", "160 KB" in decimal units, as Finder and System Settings show them.
     public static func bytes(_ b: Int64) -> String {
         let v = Double(b)

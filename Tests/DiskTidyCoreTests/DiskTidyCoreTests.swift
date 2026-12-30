@@ -405,7 +405,10 @@ final class DiskTidyCoreTests: XCTestCase {
         XCTAssertEqual(TranscriptRules.load(from: store), rules)
     }
 
-    func testFinishedCommandDoesNotWaitForItsChild() {
+    func testFinishedCommandDoesNotWaitForItsChild() throws {
+        #if os(Linux)
+        throw XCTSkip("Linux Foundation reports exit only once the command's children have gone; the app is macOS only.")
+        #endif
         let started = Date()
         let r = Shell.run("/bin/sh", ["-c", "sleep 20 & echo hi"], timeout: Shell.longTimeout)
         XCTAssertEqual(r.stdout, "hi\n")
