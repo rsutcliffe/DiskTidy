@@ -27,46 +27,64 @@ the safety tests first and stops if any fail.
 
 ## The window
 
-A sidebar lists Overview, Simulators, Docker, Colima disks, Claude, Xcode, Package caches and
-Worktrees. Overview shows free space, what grew and a button that selects every safe item and asks
-you to confirm. Items that are in use cannot be ticked. Package caches count as in use while an install or CI job runs. Opening the app shows the window; starting at login does not.
+A sidebar lists Overview, All items (largest first), Simulators, Docker, Colima disks, Claude,
+Xcode, Package caches, Worktrees and History. Overview shows free space, purgeable space, local
+APFS snapshots (with an optional confirmed Thin Snapshots action), active Colima reclaimable space
+with a one-click Trim Colima button, an interactive 24 h / 7 d / 30 d trend chart, what grew and a
+button that selects every safe item and asks you to confirm.
+
+You can search (`⌘F`) and filter by safety level, inspect any item in the right-hand Inspector
+(full paths, dates, regrowth history, exact actions and an Always keep pin), and configure
+transcript rules, alert thresholds, custom code folders and ignored items in Settings (`⌘,`).
+Items that are in use cannot be ticked. Package caches count as in use while an install or CI job
+runs, and Docker build cache counts as in use while a Docker build runs. Opening the app shows the
+window; starting at login does not.
 
 ## Menu bar monitor
 
-The menu bar shows free space. Folder sizes are recorded every hour, and the menu lists what grew
-over 24 hours or 7 days. You are notified below 30 GB free, after a fall of 5 GB or more, or after a fall of 15 GB over a day.
-Photos, Music, Movies and other apps' containers are not measured. macOS may ask for access to
-Desktop, Documents and Downloads.
+The menu bar shows free space (switching to a warning icon when below your low-space limit) and a
+7-day sparkline in the popover. Folder sizes are recorded every hour, and the menu lists what grew
+over 24 hours or 7 days. Alert limits default to below 30 GB free, a fall of 5 GB or more, or a
+fall of 15 GB over a day (adjustable in Settings). Photos, Music, Movies and other apps' containers
+are not measured. macOS may ask for access to Desktop, Documents and Downloads.
 
-It also offers simulator wallpaper caches, simulators (erase), Xcode DerivedData and device support,
-and package caches. Booted simulators are never touched. Docker database volumes are Move only.
-Colima VMs are measured but never offered. A leftover Colima data disk, one with no virtual
-machine or profile, is offered as "Check first" and can only be deleted.
+It also offers simulator wallpaper caches, simulator dyld caches, SwiftUI Preview simulators,
+simulators (erase), simulator runtimes, Xcode DerivedData, device support and caches, package and
+AI/ML caches (npm, pnpm, Yarn, Bun, uv, pip, Homebrew, SwiftPM, CocoaPods, Cargo, Go, Gradle,
+Playwright, Hugging Face, Ollama and MLX), Docker build cache, and leftover Colima disks. Booted
+simulators are never touched. Docker database volumes are Move only. Active Colima VMs are measured
+and can be trimmed non-destructively, never offered for deletion. A leftover Colima data disk, one
+with no virtual machine or profile, is offered as "Check first" and can only be deleted.
 
 ## Safety rules
 
 * Never offered: your code, worktrees, `memory` folders, settings, plugins, skills,
   `claude_desktop_config.json`, scratch workspaces, the VM's identity files, and any
   folder that contains one of these.
-* Worktrees (`<repo>/.claude/worktrees/*`) are listed in a report-only section at the
-  bottom: size, branch, uncommitted files and commits on no remote. They have no
-  checkbox and are never passed to Delete or Move. Remove one yourself with
-  `git worktree remove` once it shows "Clean and pushed".
+* Worktrees (`<repo>/.claude/worktrees/*` and linked worktrees reported by `git worktree list`)
+  and dormant build folders (`node_modules`, `.build`, `build/xcode`, `.next`, `target`, `.venv`
+  untouched for 60+ days) are listed in a report-only section: size, branch, uncommitted files and
+  commits on no remote. They have no checkbox and are never passed to Delete or Move. Copy the
+  `git worktree remove` command once a worktree shows "Clean and pushed".
 * Transcripts: the newest 3 per project, anything used in the last 14 days (60 if
   the project folder still exists), and anything changed in the last 24 hours are kept.
-  Change the numbers with Rules.
+  Change the numbers in Settings (`⌘,`) or Rules.
 * Docker: if Docker cannot say reliably which images are in use, no images are offered.
-* Every action re-scans first and skips anything that changed since you selected it.
+* Every action re-scans the selected categories first and skips anything that changed since you selected it.
 * Claude items are refused while Claude Desktop or a Claude Code session is running.
-* Move to Backup refuses your Mac's own disk, checks free space, copies with full
-  original paths, flushes to the drive, compares every byte, and only then removes
-  the original. A RESTORE.txt in each backup folder explains how to put things back.
-* Restore (toolbar): pick the drive, pick a backup and what to restore, and it copies
-  that back to its original path and compares every byte. It never overwrites anything already
-  there, only writes inside your home folder, refuses while Claude is running, and
-  never deletes the backup.
-* A large move shows its progress and can be cancelled. The item being copied stays on your Mac.
-* After Docker removals, Colima's disk is trimmed so macOS gets the space back.
+* Move to Backup auto-detects mounted external drives, refuses your Mac's own disk, checks free
+  space (using full Docker archive size for images), copies in cancellable 4 MB chunks with full
+  original paths, flushes to the drive, compares every byte with `F_NOCACHE`, writes SHA-256
+  checksums to `manifest.json` alongside `MANIFEST.txt` and `RESTORE.txt`, and only then removes
+  the original.
+* Restore: pick a mounted external drive or folder, optionally run Verify to check SHA-256
+  checksums, pick a backup and what to restore, and it copies that back in cancellable chunks and
+  compares every byte. It never overwrites anything already there, only writes inside your home
+  folder, refuses while Claude, Xcode or a package install is running, and never deletes the backup.
+* A large move or restore shows live byte progress, speed, ETA and can be cancelled mid-file. The
+  item being copied stays on your Mac.
+* After Docker removals, running Colima profiles are trimmed with `fstrim -av` so macOS gets the
+  space back. You can also trim Colima at any time without deleting anything.
 
 ## Notes
 

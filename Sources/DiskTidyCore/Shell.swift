@@ -1,5 +1,29 @@
 import Foundation
 
+/// Abstraction over running command-line tools so scanners and actions can be unit-tested deterministically.
+public protocol ShellRunning: Sendable {
+    func find(_ tool: String) -> String?
+    @discardableResult
+    func run(_ executable: String, _ args: [String], stdoutTo file: FileHandle?, stdinFrom input: FileHandle?, timeout: TimeInterval) -> Shell.Result
+}
+
+public extension ShellRunning {
+    @discardableResult
+    func run(_ executable: String, _ args: [String], timeout: TimeInterval = 120) -> Shell.Result {
+        run(executable, args, stdoutTo: nil, stdinFrom: nil, timeout: timeout)
+    }
+}
+
+/// Default `ShellRunning` implementation backed by `Shell`.
+public struct SystemShell: ShellRunning {
+    public init() {}
+    public func find(_ tool: String) -> String? { Shell.find(tool) }
+    @discardableResult
+    public func run(_ executable: String, _ args: [String], stdoutTo file: FileHandle?, stdinFrom input: FileHandle?, timeout: TimeInterval) -> Shell.Result {
+        Shell.run(executable, args, stdoutTo: file, stdinFrom: input, timeout: timeout)
+    }
+}
+
 /// Runs command-line tools (docker, colima, pgrep) without a shell, so
 /// names and paths are never interpreted as shell syntax.
 public enum Shell {
@@ -108,15 +132,24 @@ public enum Shell {
     }
 
     /// Command lines that are downloading packages, and a self-hosted runner's job process.
-    static let installPattern = "(npm|npm-cli\\.js|pnpm|pnpm\\.c?js|yarn|yarn\\.js) +(install|i|ci|add|update|up)( |$)"
-        + "|(^|/)(uv|pip|pip3) +(sync|add|install|pip install|lock)( |$)"
-        + "|brew(\\.rb)? +(install|upgrade|reinstall|fetch)( |$)"
+    static let installPattern = "(^|/)(npm|npm-cli\\.js|pnpm|pnpm\\.c?js|yarn|yarn\\.js|bun) +((--dir|--prefix|-C) +[^ ]+ +|--?[^ ]+ +)*(install|i|ci|add|update|up)( |$)"
+        + "|(^|/)(uv|pip|pip3) +(--?[^ ]+ +)*(sync|add|install|pip install|lock)( |$)"
+        + "|(^|/)python3? +-m +pip +(install|download|wheel)( |$)"
+        + "|(^|/)brew(\\.rb)? +(install|upgrade|reinstall|fetch)( |$)"
+        + "|(^|/)(cargo +(build|install|fetch|update)|go +(build|get|mod)|pod +(install|update)|gradle|gradlew|swift +package +(resolve|update))( |$)"
         + "|(^|/)(pnpm|yarn)$|Runner\\.Worker"
 
     /// True when a package install or CI job appears to be running, or when that cannot be told.
     public static func isInstallRunning() -> Bool {
         guard let pgrep = find("pgrep") else { return true }
         return run(pgrep, ["-a", "-f", installPattern], timeout: 10).status != 1
+    }
+
+    /// True when a Docker image build appears to be running, or when that cannot be told.
+    public static func isDockerBuildRunning() -> Bool {
+        guard let pgrep = find("pgrep") else { return true }
+        let pattern = "(^|/)docker +(build|buildx +build)( |$)|(^|/)docker-buildx +build( |$)"
+        return run(pgrep, ["-a", "-f", pattern], timeout: 10).status != 1
     }
 
     /// True when a process with exactly this name is running, or when that cannot be told.

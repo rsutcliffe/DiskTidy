@@ -240,4 +240,73 @@ final class MonitorTests: XCTestCase {
         XCTAssertEqual(Set(snapshot.sizes.keys).subtracting(["Swap"]), Set(Monitor.targets(home: home)))
         XCTAssertEqual(snapshot.items?[app]?.bytes, FileStats.usage(of: app).allocatedBytes)
     }
+
+    func testHistoryCompactsOlderThanSevenDaysToOnePerDay() {
+        let now = Date()
+        let day10Morning = now.addingTimeInterval(-10 * 86400 - 3600)
+        let day10Evening = now.addingTimeInterval(-10 * 86400)
+        let recent1 = now.addingTimeInterval(-2 * 86400)
+        let recent2 = now.addingTimeInterval(-3600)
+        let ancient = now.addingTimeInterval(-40 * 86400)
+        let raw = [
+            Snapshot(date: ancient, free: 1, sizes: [:]),
+            Snapshot(date: day10Morning, free: 2, sizes: [:]),
+            Snapshot(date: day10Evening, free: 3, sizes: [:]),
+            Snapshot(date: recent1, free: 4, sizes: [:]),
+            Snapshot(date: recent2, free: 5, sizes: [:]),
+        ]
+        let compacted = Monitor.compact(raw, now: now)
+        XCTAssertEqual(compacted.map(\.free), [3, 4, 5])
+    }
+
+    func testSimulatorRuntimeParsingAndExpandedCaches() throws {
+        let json = """
+        {
+          "RT-1": {
+            "platformIdentifier": "com.apple.platform.iphonesimulator",
+            "version": "18.2",
+            "build": "22C150",
+            "sizeBytes": 8500000000,
+            "isInternal": false,
+            "deletable": true,
+            "lastUsedAt": "2026-10-01T10:00:00Z"
+          },
+          "RT-INTERNAL": {
+            "platformIdentifier": "com.apple.platform.iphonesimulator",
+            "version": "19.0",
+            "sizeBytes": 9000000000,
+            "isInternal": true,
+            "deletable": false
+          }
+        }
+        """
+        let runtimes = DeveloperScanner.parseSimulatorRuntimes(Data(json.utf8))
+        XCTAssertEqual(runtimes.count, 1)
+        XCTAssertEqual(runtimes[0].id, "simruntime:RT-1")
+        XCTAssertEqual(runtimes[0].safety, .checkFirst)
+        XCTAssertFalse(runtimes[0].canBackUp)
+        XCTAssertTrue(runtimes[0].title.contains("18.2"))
+
+        let dev = DeveloperScanner(home: home)
+        XCTAssertTrue(dev.isAllowed(try dir(".cargo/registry/cache")))
+        XCTAssertTrue(dev.isAllowed(try dir(".bun/install/cache")))
+        XCTAssertTrue(dev.isAllowed(try dir(".cache/huggingface")))
+        XCTAssertTrue(dev.isAllowed(try dir("Library/Developer/CoreSimulator/Caches/dyld")))
+        XCTAssertTrue(dev.isAllowed(try dir("Library/Developer/Xcode/UserData/Previews/Simulator Devices")))
+        XCTAssertTrue(dev.isAllowed(try dir("Library/Caches/ms-playwright")))
+    }
+
+    func testPreferencesPersistence() throws {
+        let store = try XCTUnwrap(UserDefaults(suiteName: "disktidy-prefs-test"))
+        defer { store.removePersistentDomain(forName: "disktidy-prefs-test") }
+        store.removePersistentDomain(forName: "disktidy-prefs-test")
+        var prefs = AppPreferences(home: home)
+        prefs.lowFreeGB = 45
+        prefs.sharpDropGB = 8
+        prefs.slowDropGB = 20
+        prefs.codeRoots = [home + "/Code", home + "/Projects"]
+        prefs.ignoredIDs = ["item-1", "item-2"]
+        prefs.save(to: store)
+        XCTAssertEqual(AppPreferences.load(home: home, from: store), prefs)
+    }
 }

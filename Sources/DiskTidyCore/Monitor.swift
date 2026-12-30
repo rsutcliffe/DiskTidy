@@ -41,7 +41,9 @@ public enum Monitor {
         return children(home, except: skipHome)
             + children(home + "/Code")
             + children(home + "/.colima/_lima/_disks")
-            + children(lib, except: ["Developer", "Application Support", "Containers", "Group Containers"])
+            + children(home + "/.colima/_lima", except: ["_disks"])
+            + children(lib, except: ["Caches", "Developer", "Application Support", "Containers", "Group Containers"])
+            + children(lib + "/Caches")
             + children(lib + "/Application Support")
             + children(lib + "/Developer", except: ["CoreSimulator"])
             + children(lib + "/Developer/CoreSimulator/Devices")
@@ -110,20 +112,21 @@ public enum Monitor {
 
     /// How far free space has fallen over a day, when it is enough to mention. Catches a steady leak
     /// that never falls far enough between two checks.
-    public static func slowFall(_ history: [Snapshot], free: Int64, now: Date = Date()) -> Int64? {
+    public static func slowFall(_ history: [Snapshot], free: Int64, threshold: Int64 = slowDrop, now: Date = Date()) -> Int64? {
         let cutoff = now.addingTimeInterval(-86400)
-        guard let high = history.filter({ $0.date >= cutoff }).map(\.free).max(), high - free >= slowDrop else { return nil }
+        guard let high = history.filter({ $0.date >= cutoff }).map(\.free).max(), high - free >= threshold else { return nil }
         return high - free
     }
 
     /// Messages to notify. `anchor` is the free space to measure a fall from; `previous` the last reading.
-    public static func alerts(free: Int64, previous: Int64?, anchor: Int64?) -> (messages: [String], anchor: Int64) {
+    public static func alerts(free: Int64, previous: Int64?, anchor: Int64?,
+                              lowLimit: Int64 = lowFree, dropLimit: Int64 = sharpDrop) -> (messages: [String], anchor: Int64) {
         var messages: [String] = []
         var next = max(anchor ?? free, free)
-        if free < lowFree && (previous ?? .max) >= lowFree {
+        if free < lowLimit && (previous ?? .max) >= lowLimit {
             messages.append("Only \(Format.bytes(free)) free.")
         }
-        if next - free >= sharpDrop {
+        if next - free >= dropLimit {
             messages.append("Free space fell by \(Format.bytes(next - free)), to \(Format.bytes(free)).")
             next = free
         }
@@ -143,10 +146,30 @@ public enum Monitor {
 
     @discardableResult
     public static func append(_ snapshot: Snapshot, to file: String) -> [Snapshot] {
-        let cutoff = snapshot.date.addingTimeInterval(-keepDays * 86400)
-        let history = load(file).filter { $0.date >= cutoff } + [snapshot]
+        let history = compact(load(file) + [snapshot], now: snapshot.date)
         save(history, to: file)
         return history
+    }
+
+    /// Keeps all snapshots from the last 7 days, and at most one snapshot per calendar day
+    /// (the latest) for days 8 through `keepDays`. Drops anything older than `keepDays`.
+    public static func compact(_ snapshots: [Snapshot], now: Date = Date()) -> [Snapshot] {
+        let maxAge = now.addingTimeInterval(-keepDays * 86400)
+        let recentCutoff = now.addingTimeInterval(-7 * 86400)
+        let kept = snapshots.filter { $0.date >= maxAge }.sorted { $0.date < $1.date }
+        var olderByDay: [String: Snapshot] = [:]
+        var recent: [Snapshot] = []
+        let cal = Calendar(identifier: .gregorian)
+        for s in kept {
+            if s.date >= recentCutoff {
+                recent.append(s)
+            } else {
+                let comps = cal.dateComponents([.year, .month, .day], from: s.date)
+                let key = "\(comps.year ?? 0)-\(comps.month ?? 0)-\(comps.day ?? 0)"
+                olderByDay[key] = s
+            }
+        }
+        return (olderByDay.values + recent).sorted { $0.date < $1.date }
     }
 
     /// Takes removed items off the newest record, so growth is right without measuring again.
@@ -166,6 +189,24 @@ public enum Monitor {
                 }
             }
         }
+        history.append(last)
+        save(history, to: file)
+        return history
+    }
+
+    /// Re-measures only `~/.colima/_lima/_disks/*` in the latest snapshot after a Docker trim.
+    @discardableResult
+    public static func refreshColimaDisks(home: String = NSHomeDirectory(), in file: String) -> [Snapshot] {
+        var history = load(file)
+        guard var last = history.popLast() else { return [] }
+        let disksRoot = home + "/.colima/_lima/_disks"
+        let disks = ((try? FileManager.default.contentsOfDirectory(atPath: disksRoot)) ?? [])
+            .map { disksRoot + "/" + $0 }
+            .filter(FileStats.isDirectory)
+        guard !disks.isEmpty else { return [] }
+        let res = Shell.run("/usr/bin/nice", ["-n", "15", "/usr/bin/du", "-skx"] + disks, timeout: 120)
+        guard !res.timedOut else { return [] }
+        for (path, size) in parseDU(res.stdout) { last.sizes[path] = size }
         history.append(last)
         save(history, to: file)
         return history

@@ -34,9 +34,20 @@ public struct WorktreeReport: Identifiable, Hashable, Sendable {
     public let unpushed: Int?
     public let hasRemote: Bool
     public let state: State
+    /// Shell command a user can copy into Terminal to remove this worktree safely.
+    public var removeCommand: String {
+        let escaped = path.replacingOccurrences(of: "\"", with: "\\\"")
+        if let repoRoot {
+            let escapedRepo = repoRoot.replacingOccurrences(of: "\"", with: "\\\"")
+            return "git -C \"\(escapedRepo)\" worktree remove \"\(escaped)\""
+        }
+        return "git worktree remove \"\(escaped)\""
+    }
+
+    public let repoRoot: String?
+
     /// Why git could not be read, when `state` is `.unknown`.
     public let problem: String?
-
     /// One line describing what is at risk, for the row.
     public var detail: String {
         switch state {
@@ -55,11 +66,16 @@ public struct WorktreeReport: Identifiable, Hashable, Sendable {
 extension ClaudeScanner {
     static let worktreeMarker = "/.claude/worktrees/"
 
-    /// Repository roots: every folder in `~/Code`, plus working directories recorded in Claude Code transcripts.
-    func worktreeRoots() -> [String] {
+    /// Repository roots: every folder in `codeRoots`, plus working directories recorded in Claude Code transcripts.
+    func worktreeRoots(codeRoots: [String]? = nil) -> [String] {
         let fm = FileManager.default
-        let code = home + "/Code"
-        var roots = Set(((try? fm.contentsOfDirectory(atPath: code)) ?? []).map { code + "/" + $0 })
+        let searchRoots = codeRoots ?? [home + "/Code"]
+        var roots = Set<String>()
+        for base in searchRoots {
+            for child in (try? fm.contentsOfDirectory(atPath: base)) ?? [] {
+                roots.insert(base + "/" + child)
+            }
+        }
         for folder in (try? fm.contentsOfDirectory(atPath: projectsDir)) ?? [] {
             let proj = projectsDir + "/" + folder
             guard FileStats.isDirectory(proj) else { continue }
@@ -74,47 +90,69 @@ extension ClaudeScanner {
         return roots.sorted()
     }
 
-    /// Lists worktrees under `<repo>/.claude/worktrees/` for every known repository. Reads only.
-    public func scanWorktrees() -> [WorktreeReport] {
+    /// Lists worktrees under `<repo>/.claude/worktrees/` AND linked git worktrees reported by
+    /// `git worktree list --porcelain` for every known repository. Reads only.
+    public func scanWorktrees(codeRoots: [String]? = nil) -> [WorktreeReport] {
         let fm = FileManager.default
         let git = Shell.find("git")
-        var out: [WorktreeReport] = []
-        for root in worktreeRoots() {
+        var candidates: [(root: String, path: String, name: String)] = []
+        var seenPaths = Set<String>()
+        for root in worktreeRoots(codeRoots: codeRoots) {
+            // 1. Folders under <repo>/.claude/worktrees/ (catches orphaned folders too).
             let dir = root + String(Self.worktreeMarker.dropLast())
             for name in ((try? fm.contentsOfDirectory(atPath: dir)) ?? []).sorted() {
                 let path = dir + "/" + name
-                guard FileStats.isDirectory(path) else { continue }
-                let u = FileStats.usage(of: path)
-                var branch: String?, uncommitted: Int?, unpushed: Int?, hasRemote = false
-                var state = WorktreeReport.State.unknown
-                var problem: String? = git == nil ? "Git is not installed" : "No .git here, so this is a leftover folder that nothing tracks"
-                if let git, FileStats.exists(path + "/.git") {
-                    // --no-optional-locks stops status from refreshing the index, so this never writes.
-                    let base = ["--no-optional-locks", "-C", path]
-                    let s = Shell.run(git, base + ["status", "--porcelain"])
-                    problem = s.ok ? "Git gave an incomplete answer"
-                                   : "Its git link points to a repository that is no longer there"
-                    if s.ok {
-                        uncommitted = s.stdout.split(separator: "\n").count
-                        let b = Shell.run(git, base + ["symbolic-ref", "--short", "-q", "HEAD"])
-                        branch = b.ok ? b.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "detached HEAD"
-                    }
-                    let r = Shell.run(git, base + ["remote"])
-                    hasRemote = r.ok && !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    if hasRemote {
-                        let c = Shell.run(git, base + ["rev-list", "--count", "HEAD", "--not", "--remotes"])
-                        if c.ok { unpushed = Int(c.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                    }
-                    if let n = uncommitted, r.ok, hasRemote ? unpushed != nil : true {
-                        state = (n == 0 && hasRemote && unpushed == 0) ? .clean : .unsaved
-                        problem = nil
+                guard FileStats.isDirectory(path), seenPaths.insert(path).inserted else { continue }
+                candidates.append((root, path, name))
+            }
+            // 2. Any other linked git worktrees for this repository.
+            if let git, FileStats.exists(root + "/.git") {
+                let list = Shell.run(git, ["--no-optional-locks", "-C", root, "worktree", "list", "--porcelain"], timeout: 15)
+                if list.ok {
+                    let realRoot = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+                    for line in list.stdout.split(separator: "\n") where line.hasPrefix("worktree ") {
+                        let wtPath = String(line.dropFirst("worktree ".count))
+                        let realWT = URL(fileURLWithPath: wtPath).resolvingSymlinksInPath().path
+                        guard realWT != realRoot, FileStats.isDirectory(wtPath),
+                              seenPaths.insert(wtPath).inserted else { continue }
+                        candidates.append((root, wtPath, (wtPath as NSString).lastPathComponent))
                     }
                 }
-                out.append(WorktreeReport(
-                    path: path, project: (root as NSString).lastPathComponent, name: name, branch: branch,
-                    sizeBytes: u.allocatedBytes, lastModified: u.newestModify, uncommitted: uncommitted,
-                    unpushed: unpushed, hasRemote: hasRemote, state: state, problem: problem))
             }
+        }
+        var out: [WorktreeReport] = []
+        for c in candidates {
+            let path = c.path, root = c.root, name = c.name
+            let u = FileStats.usage(of: path)
+            var branch: String?, uncommitted: Int?, unpushed: Int?, hasRemote = false
+            var state = WorktreeReport.State.unknown
+            var problem: String? = git == nil ? "Git is not installed" : "No .git here, so this is a leftover folder that nothing tracks"
+            if let git, FileStats.exists(path + "/.git") {
+                // --no-optional-locks stops status from refreshing the index, so this never writes.
+                let base = ["--no-optional-locks", "-C", path]
+                let s = Shell.run(git, base + ["status", "--porcelain"])
+                problem = s.ok ? "Git gave an incomplete answer"
+                               : "Its git link points to a repository that is no longer there"
+                if s.ok {
+                    uncommitted = s.stdout.split(separator: "\n").count
+                    let b = Shell.run(git, base + ["symbolic-ref", "--short", "-q", "HEAD"])
+                    branch = b.ok ? b.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "detached HEAD"
+                }
+                let r = Shell.run(git, base + ["remote"])
+                hasRemote = r.ok && !r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if hasRemote {
+                    let cRev = Shell.run(git, base + ["rev-list", "--count", "HEAD", "--not", "--remotes"])
+                    if cRev.ok { unpushed = Int(cRev.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                }
+                if let n = uncommitted, r.ok, hasRemote ? unpushed != nil : true {
+                    state = (n == 0 && hasRemote && unpushed == 0) ? .clean : .unsaved
+                    problem = nil
+                }
+            }
+            out.append(WorktreeReport(
+                path: path, project: (root as NSString).lastPathComponent, name: name, branch: branch,
+                sizeBytes: u.allocatedBytes, lastModified: u.newestModify, uncommitted: uncommitted,
+                unpushed: unpushed, hasRemote: hasRemote, state: state, repoRoot: root, problem: problem))
         }
         return out.sorted { $0.sizeBytes > $1.sizeBytes }
     }

@@ -26,8 +26,9 @@ public enum Safety: Int, Comparable, Sendable {
 }
 
 public enum ItemCategory: String, CaseIterable, Sendable {
-    case vmImage, sessionData, appCache, appLogs, codeTranscripts, codeDebug, dockerImages, dockerVolumes, dockerBuildCache
-    case simulatorCache, simulator, xcodeData, packageCache, colimaDisk
+    case vmImage, sessionData, appCache, appLogs, codeTranscripts, codeDebug
+    case dockerImages, dockerVolumes, dockerBuildCache, dockerContainers
+    case simulatorCache, simulator, simulatorRuntime, xcodeData, packageCache, editorCache, aiCache, colimaDisk
 
     public var title: String {
         switch self {
@@ -40,10 +41,14 @@ public enum ItemCategory: String, CaseIterable, Sendable {
         case .dockerImages: return "Unused Docker images"
         case .dockerVolumes: return "Unused Docker volumes"
         case .dockerBuildCache: return "Docker build cache"
+        case .dockerContainers: return "Stopped Docker containers"
         case .simulatorCache: return "Simulator caches"
         case .simulator: return "Simulators"
+        case .simulatorRuntime: return "Simulator runtimes"
         case .xcodeData: return "Xcode build data"
         case .packageCache: return "Package caches"
+        case .editorCache: return "Editor caches"
+        case .aiCache: return "AI and ML caches"
         case .colimaDisk: return "Leftover Colima disks"
         }
     }
@@ -60,10 +65,14 @@ public enum ItemCategory: String, CaseIterable, Sendable {
         case .dockerImages: return "square.stack.3d.up"
         case .dockerVolumes: return "cylinder.split.1x2"
         case .dockerBuildCache: return "square.3.layers.3d.down.right"
+        case .dockerContainers: return "cube.transparent"
         case .simulatorCache: return "photo.stack"
         case .simulator: return "iphone"
+        case .simulatorRuntime: return "opticaldisc"
         case .xcodeData: return "hammer"
         case .packageCache: return "archivebox"
+        case .editorCache: return "chevron.left.forwardslash.chevron.right"
+        case .aiCache: return "cpu"
         case .colimaDisk: return "externaldrive.badge.questionmark"
         }
     }
@@ -76,12 +85,12 @@ public enum Area: String, CaseIterable, Sendable {
 
     public var categories: [ItemCategory] {
         switch self {
-        case .simulators: return [.simulatorCache, .simulator]
-        case .docker: return [.dockerImages, .dockerVolumes, .dockerBuildCache]
+        case .simulators: return [.simulatorCache, .simulator, .simulatorRuntime]
+        case .docker: return [.dockerImages, .dockerVolumes, .dockerBuildCache, .dockerContainers]
         case .colima: return [.colimaDisk]
         case .claude: return [.vmImage, .sessionData, .appCache, .appLogs, .codeTranscripts, .codeDebug]
         case .xcode: return [.xcodeData]
-        case .caches: return [.packageCache]
+        case .caches: return [.packageCache, .editorCache, .aiCache]
         }
     }
 }
@@ -94,7 +103,10 @@ public enum ItemKind: Hashable, Sendable {
     case dockerImage(id: String, refs: [String])
     case dockerVolume(name: String)
     case dockerBuildCache
+    case dockerContainer(id: String, name: String)
     case simulator(udid: String)
+    case simulatorRuntime(id: String)
+    case unavailableSimulators(udids: [String])
 }
 
 public struct CleanupItem: Identifiable, Hashable, Sendable {
@@ -106,6 +118,9 @@ public struct CleanupItem: Identifiable, Hashable, Sendable {
     public let paths: [String]
     /// Real space used on disk, in bytes.
     public let sizeBytes: Int64
+    /// Space needed when backed up (for example a Docker image's full tar size including shared layers).
+    /// Nil means use `sizeBytes` (or apparent bytes for files).
+    public let backupSizeBytes: Int64?
     public let lastAccessed: Date?
     public let lastModified: Date?
     /// Plain-English summary of what the item contains.
@@ -117,24 +132,46 @@ public struct CleanupItem: Identifiable, Hashable, Sendable {
     public let location: String
 
     public init(id: String, category: ItemCategory, kind: ItemKind = .files, title: String, paths: [String],
-                sizeBytes: Int64, lastAccessed: Date?, lastModified: Date?, contents: String,
-                whySafe: String, safety: Safety, location: String) {
+                sizeBytes: Int64, backupSizeBytes: Int64? = nil, lastAccessed: Date?, lastModified: Date?,
+                contents: String, whySafe: String, safety: Safety, location: String) {
         self.id = id; self.category = category; self.kind = kind; self.title = title; self.paths = paths
-        self.sizeBytes = sizeBytes; self.lastAccessed = lastAccessed; self.lastModified = lastModified
+        self.sizeBytes = sizeBytes; self.backupSizeBytes = backupSizeBytes
+        self.lastAccessed = lastAccessed; self.lastModified = lastModified
         self.contents = contents; self.whySafe = whySafe; self.safety = safety; self.location = location
     }
 
-    /// Simulators and Colima disks can only be deleted.
+    /// Simulators, simulator runtimes, stopped containers, Colima disks and Docker build cache can only be deleted.
     public var canBackUp: Bool {
-        if case .simulator = kind { return false }
-        return category != .colimaDisk && category != .dockerBuildCache
+        switch kind {
+        case .simulator, .simulatorRuntime, .unavailableSimulators, .dockerBuildCache, .dockerContainer: return false
+        default: return category != .colimaDisk
+        }
+    }
+
+    /// Logical family identifier used for repeat-offender regrowth tracking across rotated hashes/tags.
+    public var familyKey: String {
+        switch kind {
+        case .dockerImage(_, let refs):
+            if let first = refs.first, let colon = first.lastIndex(of: ":") {
+                return "docker:" + String(first[..<colon])
+            }
+            return id
+        default:
+            if category == .xcodeData, location.contains("/DerivedData/") {
+                let name = (location as NSString).lastPathComponent
+                if let dash = name.lastIndex(of: "-"), name[name.index(after: dash)...].count >= 10 {
+                    return "xcode:" + String(name[..<dash])
+                }
+            }
+            return id
+        }
     }
 
     /// The same item with a different last-accessed date.
     public func withLastAccessed(_ date: Date?) -> CleanupItem {
         CleanupItem(id: id, category: category, kind: kind, title: title, paths: paths, sizeBytes: sizeBytes,
-                    lastAccessed: date, lastModified: lastModified, contents: contents, whySafe: whySafe,
-                    safety: safety, location: location)
+                    backupSizeBytes: backupSizeBytes, lastAccessed: date, lastModified: lastModified,
+                    contents: contents, whySafe: whySafe, safety: safety, location: location)
     }
 }
 
@@ -173,6 +210,51 @@ public struct ProtectedSummary: Sendable, Equatable {
     public var bytes: Int64
 }
 
+/// Persisted user preferences for alert limits, code roots and ignored ("always keep") items.
+public struct AppPreferences: Sendable, Equatable {
+    public var lowFreeGB: Int = 30
+    public var sharpDropGB: Int = 5
+    public var slowDropGB: Int = 15
+    public var backupDriveReminder: Bool = true
+    public var codeRoots: [String]
+    public var ignoredIDs: Set<String> = []
+
+    public init(home: String = NSHomeDirectory(), lowFreeGB: Int = 30, sharpDropGB: Int = 5,
+                slowDropGB: Int = 15, backupDriveReminder: Bool = true, codeRoots: [String]? = nil,
+                ignoredIDs: Set<String> = []) {
+        self.lowFreeGB = lowFreeGB
+        self.sharpDropGB = sharpDropGB
+        self.slowDropGB = slowDropGB
+        self.backupDriveReminder = backupDriveReminder
+        self.codeRoots = codeRoots ?? [home + "/Code"]
+        self.ignoredIDs = ignoredIDs
+    }
+
+    public var lowFreeBytes: Int64 { Int64(max(1, lowFreeGB)) * 1_000_000_000 }
+    public var sharpDropBytes: Int64 { Int64(max(1, sharpDropGB)) * 1_000_000_000 }
+    public var slowDropBytes: Int64 { Int64(max(1, slowDropGB)) * 1_000_000_000 }
+
+    public static func load(home: String = NSHomeDirectory(), from store: UserDefaults = .standard) -> AppPreferences {
+        var p = AppPreferences(home: home)
+        if let n = store.object(forKey: "prefs.lowFreeGB") as? Int, n > 0 { p.lowFreeGB = n }
+        if let n = store.object(forKey: "prefs.sharpDropGB") as? Int, n > 0 { p.sharpDropGB = n }
+        if let n = store.object(forKey: "prefs.slowDropGB") as? Int, n > 0 { p.slowDropGB = n }
+        if let b = store.object(forKey: "prefs.backupDriveReminder") as? Bool { p.backupDriveReminder = b }
+        if let roots = store.stringArray(forKey: "prefs.codeRoots"), !roots.isEmpty { p.codeRoots = roots }
+        if let ignored = store.stringArray(forKey: "prefs.ignoredIDs") { p.ignoredIDs = Set(ignored) }
+        return p
+    }
+
+    public func save(to store: UserDefaults = .standard) {
+        store.set(lowFreeGB, forKey: "prefs.lowFreeGB")
+        store.set(sharpDropGB, forKey: "prefs.sharpDropGB")
+        store.set(slowDropGB, forKey: "prefs.slowDropGB")
+        store.set(backupDriveReminder, forKey: "prefs.backupDriveReminder")
+        store.set(codeRoots, forKey: "prefs.codeRoots")
+        store.set(Array(ignoredIDs).sorted(), forKey: "prefs.ignoredIDs")
+    }
+}
+
 /// What deleting an item costs you, for the confirmation.
 public enum DeleteCost: CaseIterable, Sendable {
     case downloaded, rebuilt, lost
@@ -197,7 +279,7 @@ public enum DeleteCost: CaseIterable, Sendable {
         switch item.category {
         case _ where item.safety != .safe: self = .lost
         case .appLogs, .codeTranscripts, .codeDebug: self = .lost
-        case .packageCache, .dockerImages, .dockerBuildCache, .vmImage: self = .downloaded
+        case .packageCache, .aiCache, .dockerImages, .dockerBuildCache, .vmImage, .simulatorRuntime: self = .downloaded
         default: self = .rebuilt
         }
     }

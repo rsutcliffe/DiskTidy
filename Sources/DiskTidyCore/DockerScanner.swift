@@ -10,20 +10,33 @@ public struct DockerScanner {
     }
 
     public let docker: String?
+    public let shell: any ShellRunning
 
-    public init(docker: String? = Shell.find("docker")) { self.docker = docker }
+    public init(docker: String? = Shell.find("docker"), shell: any ShellRunning = SystemShell()) {
+        self.docker = docker; self.shell = shell
+    }
 
     public enum Status: Equatable, Sendable { case notInstalled, notRunning, ready }
 
     public func status() -> Status {
         guard let docker else { return .notInstalled }
-        return Shell.run(docker, ["info", "--format", "{{.ServerVersion}}"]).ok ? .ready : .notRunning
+        return shell.run(docker, ["info", "--format", "{{.ServerVersion}}"]).ok ? .ready : .notRunning
     }
 
     public func scan() -> [CleanupItem] {
+        scan(categories: [.dockerImages, .dockerVolumes, .dockerBuildCache, .dockerContainers])
+    }
+
+    public func scan(categories: Set<ItemCategory>) -> [CleanupItem] {
         guard let docker, status() == .ready else { return [] }
-        let usage = Shell.run(docker, ["system", "df", "-v"]).stdout
-        return unusedImages(docker, unique: Self.parseUniqueImageSizes(usage)) + unusedVolumes(docker, usage: usage) + buildCache(docker)
+        let needsDF = categories.contains(.dockerImages) || categories.contains(.dockerVolumes)
+        let usage = needsDF ? shell.run(docker, ["system", "df", "-v"]).stdout : ""
+        var out: [CleanupItem] = []
+        if categories.contains(.dockerImages) { out += unusedImages(docker, unique: Self.parseUniqueImageSizes(usage)) }
+        if categories.contains(.dockerVolumes) { out += unusedVolumes(docker, usage: usage) }
+        if categories.contains(.dockerBuildCache) { out += buildCache(docker) }
+        if categories.contains(.dockerContainers) { out += stoppedContainers(docker) }
+        return out
     }
 
     /// What each image alone takes up, keyed by short image id, from `docker system df -v`.
@@ -46,7 +59,7 @@ public struct DockerScanner {
     // MARK: Build cache
 
     func buildCache(_ docker: String) -> [CleanupItem] {
-        let r = Shell.run(docker, ["system", "df", "--format", "{{json .}}"])
+        let r = shell.run(docker, ["system", "df", "--format", "{{json .}}"])
         guard r.ok else { return [] }
         for line in r.stdout.split(separator: "\n") {
             guard let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
@@ -63,22 +76,55 @@ public struct DockerScanner {
         return []
     }
 
+    // MARK: Stopped containers
+
+    func stoppedContainers(_ docker: String) -> [CleanupItem] {
+        let r = shell.run(docker, ["ps", "-a", "-s", "--no-trunc",
+                                   "--filter", "status=exited", "--filter", "status=dead",
+                                   "--format", "{{json .}}"])
+        guard r.ok else { return [] }
+        return Self.parseStoppedContainers(r.stdout)
+    }
+
+    static func parseStoppedContainers(_ stdout: String) -> [CleanupItem] {
+        var out: [CleanupItem] = []
+        for line in stdout.split(separator: "\n") {
+            guard let o = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                  let id = o["ID"] as? String, !id.isEmpty else { continue }
+            let name = (o["Names"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? String(id.prefix(12))
+            let image = o["Image"] as? String ?? "unknown image"
+            let status = o["Status"] as? String ?? "Exited"
+            let created = (o["CreatedAt"] as? String).flatMap(Self.parseDockerDate)
+            // Size field looks like "145MB (virtual 512MB)" -> take writable layer before space.
+            let rawSize = (o["Size"] as? String ?? "0B").split(separator: " ").first.map(String.init) ?? "0B"
+            let size = Format.dockerSize(rawSize)
+            guard size >= 10_000_000 else { continue }
+            out.append(CleanupItem(
+                id: "container:" + id, category: .dockerContainers, kind: .dockerContainer(id: id, name: name),
+                title: name, paths: [], sizeBytes: size, lastAccessed: nil, lastModified: created,
+                contents: "Stopped container from image \(image) (\(status)). Holding \(Format.bytes(size)) of writable layer and logs.",
+                whySafe: "Removing deletes this stopped container's filesystem changes and logs. Named volumes stay untouched.",
+                safety: .checkFirst, location: "Docker container \(String(id.prefix(12)))"))
+        }
+        return out.sorted { $0.sizeBytes > $1.sizeBytes }
+    }
+
     // MARK: Images
 
     func unusedImages(_ docker: String, unique: [String: Int64] = [:]) -> [CleanupItem] {
         // Image IDs used by any container, running or stopped. If Docker cannot answer
         // reliably, offer no images at all rather than risk offering one in use.
-        let ps = Shell.run(docker, ["ps", "-aq"])
+        let ps = shell.run(docker, ["ps", "-aq"])
         guard ps.ok else { return [] }
         let containers = ps.stdout.split(separator: "\n").map(String.init)
         var used = Set<String>()
         if !containers.isEmpty {
-            let r = Shell.run(docker, ["inspect", "--format", "{{.Image}}"] + containers)
+            let r = shell.run(docker, ["inspect", "--format", "{{.Image}}"] + containers)
             guard r.ok else { return [] }
             used = Set(r.stdout.split(separator: "\n").map(String.init))
             guard used.count > 0 else { return [] }
         }
-        let list = Shell.run(docker, ["image", "ls", "--no-trunc", "--format", "{{json .}}"])
+        let list = shell.run(docker, ["image", "ls", "--no-trunc", "--format", "{{json .}}"])
         guard list.ok else { return [] }
 
         // `image ls` gives one row per tag, so gather tags per image ID.
@@ -110,7 +156,8 @@ public struct DockerScanner {
             let newer = Self.newerTag(than: tag, in: tags[row.repo] ?? []).map { " You also have the newer \($0)." } ?? ""
             return CleanupItem(
                 id: "image:" + id, category: .dockerImages, kind: .dockerImage(id: id, refs: row.refs), title: name,
-                paths: [], sizeBytes: unique[String(id.dropFirst("sha256:".count).prefix(12))] ?? row.size, lastAccessed: nil, lastModified: row.created,
+                paths: [], sizeBytes: unique[String(id.dropFirst("sha256:".count).prefix(12))] ?? row.size,
+                backupSizeBytes: row.size, lastAccessed: nil, lastModified: row.created,
                 contents: Self.describeImage(row.repo) + newer + more + " Size shown is what this image alone takes up. Layers it shares are freed only when every image using them has gone.",
                 whySafe: "No container uses this image, running or stopped. If a project needs it again, Docker downloads it automatically.",
                 safety: .safe, location: "Docker image \(String(id.prefix(19)))")
@@ -169,12 +216,12 @@ public struct DockerScanner {
     }
 
     func unusedVolumes(_ docker: String, usage: String) -> [CleanupItem] {
-        let names = Shell.run(docker, ["volume", "ls", "-q", "--filter", "dangling=true"]).stdout
+        let names = shell.run(docker, ["volume", "ls", "-q", "--filter", "dangling=true"]).stdout
             .split(separator: "\n").map(String.init)
         guard !names.isEmpty else { return [] }
         let sizes = Self.parseVolumeSizes(usage)
         var meta: [String: [String: Any]] = [:]
-        if let data = Shell.run(docker, ["volume", "inspect"] + names).stdout.data(using: .utf8),
+        if let data = shell.run(docker, ["volume", "inspect"] + names).stdout.data(using: .utf8),
            let arr = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] {
             for v in arr { if let n = v["Name"] as? String { meta[n] = v } }
         }
@@ -207,16 +254,22 @@ public struct DockerScanner {
         }
     }
 
-    /// An image that has `tar`, for reading and writing volumes. A local one is preferred, so
-    /// a backup does not depend on being able to download `alpine`.
+    /// An image that has `tar` with gzip support, for reading and writing volumes. A local one
+    /// is preferred so a backup does not depend on downloading `alpine`. Returns `(image, local)`.
     static func tarImage(_ docker: String) -> String {
-        if Shell.run(docker, ["image", "inspect", "alpine"]).ok { return "alpine" }
+        resolveTarImage(docker).image
+    }
+
+    static func resolveTarImage(_ docker: String) -> (image: String, isLocal: Bool) {
+        func hasTarGzip(_ image: String) -> Bool {
+            Shell.run(docker, ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "tar",
+                               image, "czf", "/dev/null", "/dev/null"], timeout: 30).ok
+        }
+        if Shell.run(docker, ["image", "inspect", "alpine"]).ok, hasTarGzip("alpine") { return ("alpine", true) }
         let local = Shell.run(docker, ["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"]).stdout
             .split(separator: "\n").map(String.init).filter { !$0.contains("<none>") }
-        return local.first { image in
-            Shell.run(docker, ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "tar",
-                               image, "-cf", "/dev/null", "/dev/null"]).ok
-        } ?? "alpine"
+        if let found = local.first(where: hasTarGzip) { return (found, true) }
+        return ("alpine", false)
     }
 
     static func parseDockerDate(_ s: String) -> Date? {

@@ -6,9 +6,16 @@ public struct ClaudeScanner {
     public let home: String
     public let rules: TranscriptRules
     public let now: Date
+    /// Folder sizes already measured (for example from `du`), avoiding redundant walks in `Monitor`.
+    let measured: [String: Int64]
 
-    public init(home: String = NSHomeDirectory(), rules: TranscriptRules = TranscriptRules(), now: Date = Date()) {
-        self.home = home; self.rules = rules; self.now = now
+    public init(home: String = NSHomeDirectory(), rules: TranscriptRules = TranscriptRules(),
+                now: Date = Date(), measured: [String: Int64] = [:]) {
+        self.home = home; self.rules = rules; self.now = now; self.measured = measured
+    }
+
+    private func usage(_ path: String) -> DiskUsage {
+        measured[path].map { DiskUsage(allocatedBytes: $0) } ?? FileStats.usage(of: path)
     }
 
     var appDir: String { home + "/Library/Application Support/Claude" }
@@ -26,9 +33,10 @@ public struct ClaudeScanner {
     public func isProtected(_ path: String) -> Bool {
         let name = (path as NSString).lastPathComponent
         if path.contains("/memory/") || name == "memory" { return true }
-        if path.hasPrefix(codeDir + "/plugins") || path.hasPrefix(codeDir + "/skills") ||
-            path.hasPrefix(codeDir + "/settings") { return true }
-        if path == home + "/.claude.json" || name == "claude_desktop_config.json" { return true }
+        let protectedCodeDirs = ["/plugins", "/skills", "/settings", "/agents", "/commands", "/hooks", "/rules"]
+        if protectedCodeDirs.contains(where: { path == codeDir + $0 || path.hasPrefix(codeDir + $0 + "/") }) { return true }
+        if path.hasPrefix(codeDir + "/settings") { return true }
+        if path == home + "/.claude.json" || name == "claude_desktop_config.json" || name == "CLAUDE.md" { return true }
         if path.contains("scratch-workspaces") { return true }
         if path.hasPrefix(appDir + "/vm_bundles/"), Self.vmKeepFiles.contains(name) { return true }
         return false
@@ -136,7 +144,7 @@ public struct ClaudeScanner {
         return caches.compactMap { name, desc in
             let path = appDir + "/" + name
             guard FileStats.exists(path) else { return nil }
-            let u = FileStats.usage(of: path)
+            let u = usage(path)
             return CleanupItem(
                 id: path, category: .appCache, title: name, paths: [path],
                 sizeBytes: u.allocatedBytes, lastAccessed: u.newestAccess, lastModified: u.newestModify,
@@ -149,7 +157,7 @@ public struct ClaudeScanner {
     func scanLogs() -> [CleanupItem] {
         let files = ((try? FileManager.default.contentsOfDirectory(atPath: logDir)) ?? []).sorted().map { logDir + "/" + $0 }
         guard !files.isEmpty else { return [] }
-        let u = FileStats.usage(of: files)
+        let u = measured[logDir].map { DiskUsage(allocatedBytes: $0) } ?? FileStats.usage(of: files)
         return [CleanupItem(
             id: logDir, category: .appLogs, title: "Claude Desktop logs (\(files.count) files)", paths: files,
             sizeBytes: u.allocatedBytes, lastAccessed: u.newestAccess, lastModified: u.newestModify,
@@ -159,20 +167,62 @@ public struct ClaudeScanner {
     }
 
     func scanDebug() -> [CleanupItem] {
+        var out: [CleanupItem] = []
         let dir = codeDir + "/debug"
         let cutoff = now.addingTimeInterval(-Double(rules.minAgeDays) * 86400)
         let files = ((try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [])
             .sorted()
             .map { dir + "/" + $0 }
             .filter { (FileStats.modified($0) ?? now) < cutoff }
-        guard !files.isEmpty else { return [] }
-        let u = FileStats.usage(of: files)
-        return [CleanupItem(
-            id: dir, category: .codeDebug, title: "Debug logs older than \(rules.minAgeDays) days (\(files.count) files)",
-            paths: files, sizeBytes: u.allocatedBytes, lastAccessed: u.newestAccess, lastModified: u.newestModify,
-            contents: "Claude Code's internal debug output from past sessions.",
-            whySafe: "Diagnostic only. Nothing reads these files again once a session has ended.",
-            safety: .safe, location: dir)]
+        if !files.isEmpty {
+            let u = FileStats.usage(of: files)
+            out.append(CleanupItem(
+                id: dir, category: .codeDebug, title: "Debug logs older than \(rules.minAgeDays) days (\(files.count) files)",
+                paths: files, sizeBytes: u.allocatedBytes, lastAccessed: u.newestAccess, lastModified: u.newestModify,
+                contents: "Claude Code's internal debug output from past sessions.",
+                whySafe: "Diagnostic only. Nothing reads these files again once a session has ended.",
+                safety: .safe, location: dir))
+        }
+        let extraDirs: [(String, String, String)] = [
+            ("paste-cache", "Claude Code paste cache", "Temporary pasted text and snippets saved by past sessions."),
+            ("image-cache", "Claude Code image cache", "Temporary images cached from past sessions."),
+            ("shell-snapshots", "Claude Code shell snapshots", "Saved shell environment snapshots from past sessions."),
+        ]
+        for (sub, title, desc) in extraDirs {
+            let subDir = codeDir + "/" + sub
+            let old = ((try? FileManager.default.contentsOfDirectory(atPath: subDir)) ?? [])
+                .sorted()
+                .map { subDir + "/" + $0 }
+                .filter { !isProtected($0) && (FileStats.modified($0) ?? now) < cutoff }
+            guard !old.isEmpty else { continue }
+            let u = FileStats.usage(of: old)
+            out.append(CleanupItem(
+                id: subDir, category: .codeDebug, title: "\(title) (\(old.count) files)",
+                paths: old, sizeBytes: u.allocatedBytes, lastAccessed: u.newestAccess, lastModified: u.newestModify,
+                contents: desc,
+                whySafe: "Older than \(rules.minAgeDays) days. Safe to remove while Claude Code is closed.",
+                safety: .safe, location: subDir))
+        }
+        // Old native Claude Code versions: always keep the newest version.
+        let versionsDir = home + "/.local/share/claude/versions"
+        let versions = ((try? FileManager.default.contentsOfDirectory(atPath: versionsDir)) ?? [])
+            .map { versionsDir + "/" + $0 }
+            .filter { !isProtected($0) }
+            .sorted { (FileStats.modified($0) ?? .distantPast) > (FileStats.modified($1) ?? .distantPast) }
+        if versions.count > 1 {
+            let oldVersions = Array(versions.dropFirst()).sorted()
+            let u = FileStats.usage(of: oldVersions)
+            if u.allocatedBytes > 0 {
+                out.append(CleanupItem(
+                    id: versionsDir, category: .codeDebug,
+                    title: "Old Claude Code versions (\(oldVersions.count) kept behind newest)",
+                    paths: oldVersions, sizeBytes: u.allocatedBytes, lastAccessed: u.newestAccess, lastModified: u.newestModify,
+                    contents: "Previous native Claude Code binaries left after updates.",
+                    whySafe: "The newest version is kept. Removing older copies only frees space.",
+                    safety: .safe, location: versionsDir))
+            }
+        }
+        return out
     }
 
     // MARK: Transcripts

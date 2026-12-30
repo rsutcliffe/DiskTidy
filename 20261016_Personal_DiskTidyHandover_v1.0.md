@@ -21,7 +21,7 @@ The app automates the analysis from that session, with the same safety rules.
 
 | Area | State |
 |---|---|
-| Core library `DiskTidyCore` | Compiles. All 49 XCTest tests pass on macOS (Xcode 27, Swift 6.4) |
+| Core library `DiskTidyCore` | Compiles. All 78 XCTest tests pass on macOS (Xcode 27, Swift 6.4) |
 | App target `DiskTidy` (SwiftUI) | **Compiles and launches** with Xcode 27 (`xcodebuild` and `swift build`), no warnings. Compiled with Xcode only; the Command Line Tools alone are untested |
 | `build-app.sh` | Runs on the Mac: tests, release build, icon, `.app` bundle, signing with the Apple Development certificate (ad-hoc if none) |
 | Docker actions (save, export, rm, load, volume restore) | Logic written. **Never run against a real Docker daemon** (Colima was stopped) |
@@ -43,19 +43,34 @@ The project is under git since 27 December 2026. It has no remote, so this Mac h
 ```
 Package.swift                 tools 5.9 (Swift 5 language mode). App target only declared on macOS
 Sources/DiskTidyCore/         Foundation only; builds and tests on Linux
-  Models.swift                Safety, ItemCategory, ItemKind, CleanupItem, TranscriptRules, ProtectedSummary
-  FileStats.swift             lstat-based sizes (allocated blocks, like du), access/modify dates, free space, device id
-  ClaudeScanner.swift         Claude Desktop + Claude Code discovery and protection rules
-  DockerScanner.swift         unused images (grouped by image ID with all tags) and dangling volumes
-  Cleaner.swift               delete; move-to-backup (copy, flush, byte compare, remove); Docker export; Colima trim
-  WorktreeScanner.swift       report-only list of <repo>/.claude/worktrees/* (size, branch, uncommitted, unpushed). Never a CleanupItem
-  Restorer.swift              reads a backup's MANIFEST.txt and puts it back (no overwrite, home folder only, byte compare, backup kept)
-  Shell.swift                 Process runner (no shell, optional stdin/stdout files), tool lookup, Claude Code running check
-  Format.swift                sizes, UK relative dates, Docker size parsing
+  Models.swift                Safety, ItemCategory, ItemKind, CleanupItem, TranscriptRules, AppPreferences, DeleteCost
+  FileStats.swift             POSIX fts_open sizes (allocated blocks, like du), access/modify dates, free space, device id
+  SHA256Digest.swift          Hardware-accelerated CryptoKit SHA-256 on Apple platforms with pure-Swift fallback on Linux
+  BackupManifest.swift        Structured manifest.json (v2) with titles, byte sizes and SHA-256 hashes
+  ClaudeScanner.swift         Claude Desktop + Claude Code discovery, extra caches, old native versions and protection rules
+  DockerScanner.swift         Unused images (unique + full backup size), dangling volumes, BuildKit cache and local tar helper
+  DeveloperScanner.swift      Simulators, simulator runtimes, SwiftUI previews, dyld caches, Xcode, package & AI/ML caches, leftover Colima disks
+  SystemStorage.swift         APFS local snapshots, purgeable space, Colima live VM reclaimable space, container runtime detection, dormant repo artefacts (report only)
+  WorktreeScanner.swift       Report-only list of .claude/worktrees and linked git worktrees with copyable remove commands
+  Monitor.swift               Hourly one-walk du tracking, 7-day/30-day compaction, growth and alerts
+  Diagnosis.swift             TrackedItem snapshots, Cleanup history (cleanups.json), regrowth and cause attribution
+  Rescan.swift                Category-scoped re-checks before acting and instant remaining-item filtering
+  Cleaner.swift               Delete; chunked cancellable move-to-backup (copy, flush, F_NOCACHE compare + SHA-256, remove); Docker export; Colima trim
+  Restorer.swift              Reads manifest.json or MANIFEST.txt, verifies SHA-256, selective chunked restore with running-app guards
+  Shell.swift                 Process runner with timeouts and child signalling, tool lookup, running-app / install / Docker build checks
+  Format.swift                Decimal sizes, UK relative dates, Docker size parsing
 Sources/DiskTidy/             SwiftUI app
-  DiskTidyApp.swift           entry point
-  AppModel.swift              @Observable state, scan, selection, safety checks before acting, actions
-  ContentView.swift           header + Charts bar chart, list (largest first / by category), action bar, sheets
+  DiskTidyApp.swift           Entry point, MenuBarExtra with low-space badge, Settings scene and keyboard commands
+  AppModel.swift              @Observable state, concurrent TaskGroup scan, cached derived lists, selection, actions, trim & snapshot thinning
+  MonitorModel.swift          Adaptive free-space polling (5 s visible, 60 s background), cached growth lists, hourly checks and alerts
+  MountedVolumes.swift        External drive auto-detection with mount/unmount notifications
+  ContentView.swift           Main window coordinator, sidebar, DeleteSheet, ActionBar with external drive menu, Toast
+  OverviewAndListViews.swift  Overview (hero, APFS snapshots, Colima trim, interactive chart), All items (largest first), AreaPage, search/filter
+  InspectorView.swift         Collapsible right-hand item inspector with exact actions, paths and Always keep toggle
+  WorktreesAndHistoryViews.swift Report-only Worktrees + dormant artefacts (with copy command and Open in Terminal), Cleanup History view
+  RestoreSheet.swift          ProgressSheet (bytes, MB/s, ETA, cancel) and RestoreSheet (drive pills, SHA-256 Verify, rich selective restore)
+  SettingsView.swift          Tabbed Settings (Transcripts, Alerts, Code folders, Always keep) and RulesPopover
+  MenuView.swift              Menu bar popover with 7-day sparkline, Colima trim shortcut and clickable GrowthSection
 Tests/DiskTidyCoreTests/      mock home folder tests
 Tools/make-icon.swift         draws the app icon and writes Resources/AppIcon.icns (swift Tools/make-icon.swift)
 Resources/AppIcon.icns        bundled by build-app.sh
@@ -116,7 +131,13 @@ Every one of these exists because of something found during the session.
     - `Restorer` itself refuses Claude folders while Claude runs, and refuses a path that a link leads outside home.
     - If `pgrep` fails in any way other than "no match", the app counts as running.
     - Docker volumes are read and written with `tar` from a local image where `alpine` is absent, with no network.
-    - Docker build cache is offered as Safe (`docker builder prune --all`). It cannot be backed up.
+16. **Hardening, speed, coverage and UX passes** (30 December 2026):
+    - Chunked 4 MB file copy in `Cleaner` and `Restorer` with mid-file cancellation, ExFAT-friendly writes, live byte/speed/ETA progress, and `manifest.json` with SHA-256 checksums + on-demand `Restorer.verify`.
+    - Docker backups use full image size for free-space checks, collision-proof `<name>_<shortID>.tar` filenames, gzip-verified local `tar` helper probing, and an active Docker build guard before `builder prune`.
+    - `Restorer` also refuses Xcode paths while Xcode runs and package caches while an install/CI job runs.
+    - `FileStats.usage` uses POSIX `fts_open`; `AppModel` scans concurrently via `TaskGroup`; `Rescan.current` scopes per developer sub-category; `Monitor.compact` compacts history beyond 7 days to daily snapshots; `MonitorModel` polls every 5 s while visible and 60 s in the background.
+    - Expanded allow-listed coverage: simulator runtimes, SwiftUI Preview simulators, simulator dyld caches, visionOS/tvOS DeviceSupport, Xcode app cache, SwiftPM/CocoaPods/Cargo/Go/Bun/Gradle/Playwright caches, AI/ML caches (Hugging Face, Ollama, MLX as Check first), Claude Code extra caches and old native versions (keeping newest), APFS local snapshots (confirmed thin action), live Colima reclaimable space with one-click Trim Colima, linked `git worktree list`, and report-only dormant repo build folders.
+    - Modular SwiftUI UI: All items (largest first) with search (`⌘F`) and safety filters, collapsible right-hand Inspector, Worktrees copy-command and Open in Terminal, Cleanup History view, mounted external drive auto-detection, tabbed Settings (`⌘,`) and Always keep pins.
 
 ## 5. Unverified assumptions to check on the Mac
 

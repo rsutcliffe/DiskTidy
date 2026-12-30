@@ -34,6 +34,7 @@ final class DiskTidyCoreTests: XCTestCase {
     func restorer(docker: String? = nil) -> Restorer {
         let r = Restorer(home: home, docker: docker)
         r.claudeDesktopRunning = { false }; r.claudeCodeRunning = { false }
+        r.xcodeRunning = { false }; r.installRunning = { false }
         return r
     }
 
@@ -77,6 +78,7 @@ final class DiskTidyCoreTests: XCTestCase {
     func cleaner() -> Cleaner {
         let c = Cleaner(home: home, docker: nil, colima: nil)
         c.claudeDesktopRunning = { false }; c.claudeCodeRunning = { false }
+        c.xcodeRunning = { false }; c.installRunning = { false }; c.dockerBuildRunning = { false }
         return c
     }
 
@@ -489,9 +491,114 @@ final class DiskTidyCoreTests: XCTestCase {
         XCTAssertFalse(cache.canBackUp)
         XCTAssertEqual(DockerScanner.tarImage(docker.path), "node:24")
         let c = Cleaner(home: home, docker: docker.path, colima: nil)
+        c.dockerBuildRunning = { false }
         XCTAssertEqual(c.delete([cache]).completed, ["buildcache"])
         XCTAssertTrue(docker.calls().contains("builder prune --all --force"))
         XCTAssertEqual(Cleaner.runningProfiles("{\"name\":\"a\",\"status\":\"Running\"}\n{\"name\":\"b\",\"status\":\"Stopped\"}"), ["a"])
+    }
+
+    func testBackupManifestSHA256AndVerify() throws {
+        let items = scan().filter { [.vmImage, .appCache].contains($0.category) }
+        let c = cleaner(); c.allowSameDisk = true
+        let r = try c.moveToBackup(items, destination: dest)
+        let run = try XCTUnwrap(r.backupFolder)
+        XCTAssertTrue(FileStats.exists(run + "/manifest.json"))
+        let set = try XCTUnwrap(Restorer.findBackups(in: dest).first)
+        XCTAssertGreaterThan(set.totalBytes, 0)
+        XCTAssertTrue(set.richEntries.allSatisfy { $0.sha256 != nil || $0.fileHashes != nil })
+        let ok = restorer().verify(set)
+        XCTAssertTrue(ok.ok, "\(ok.failures)")
+        XCTAssertEqual(ok.verified, set.richEntries.count)
+
+        // Tamper with one byte of a backed-up file and confirm verification catches it.
+        let rootfs = try XCTUnwrap(set.files.first { $0.hasSuffix("rootfs.img") })
+        let h = try XCTUnwrap(FileHandle(forWritingAtPath: run + "/files" + rootfs))
+        h.seek(toFileOffset: 100); h.write(Data([0xAA])); try h.close()
+        let bad = restorer().verify(set)
+        XCTAssertFalse(bad.ok)
+        XCTAssertEqual(bad.failures.count, 1)
+    }
+
+    func testChunkedCopyCancelsMidSingleLargeFile() throws {
+        try write("Library/Application Support/Claude/Cache/big.bin", bytes: 9 * 1024 * 1024)
+        let cache = try XCTUnwrap(scan().first { $0.title == "Cache" })
+        let c = cleaner(); c.allowSameDisk = true
+        var ticks = 0
+        c.progress = { _, _ in ticks += 1 }
+        c.isCancelled = { ticks >= 1 }
+        let r = try c.moveToBackup([cache], destination: dest)
+        XCTAssertTrue(r.completed.isEmpty)
+        XCTAssertTrue(FileStats.exists(home + "/Library/Application Support/Claude/Cache/big.bin"))
+        let copy = try XCTUnwrap(r.backupFolder) + "/files" + cache.paths[0]
+        XCTAssertFalse(fm.fileExists(atPath: copy))
+        XCTAssertGreaterThanOrEqual(ticks, 1)
+    }
+
+    func testRestoreRefusesXcodeAndInstallRunning() throws {
+        let xcodePath = home + "/Library/Developer/Xcode/DerivedData/App-abc"
+        let npmPath = home + "/.npm/_cacache"
+        let run = dest + "/DiskTidyBackup/20260101_000001"
+        for p in [xcodePath, npmPath] {
+            try fm.createDirectory(atPath: run + "/files" + p, withIntermediateDirectories: true)
+            fm.createFile(atPath: run + "/files" + p + "/a", contents: Data("x".utf8))
+        }
+        try [xcodePath, npmPath].joined(separator: "\n").write(toFile: run + "/MANIFEST.txt", atomically: true, encoding: .utf8)
+        let set = try XCTUnwrap(Restorer.findBackups(in: dest).first)
+        let r = restorer()
+        r.xcodeRunning = { true }; r.installRunning = { true }
+        let report = try r.restore(set)
+        XCTAssertEqual(report.restored, [])
+        XCTAssertEqual(report.failures.count, 2)
+        XCTAssertFalse(FileStats.exists(xcodePath))
+        XCTAssertFalse(FileStats.exists(npmPath))
+    }
+
+    func testInstallPatternAnchoringAndExtraProtectedClaudeFiles() throws {
+        let pattern = try! NSRegularExpression(pattern: Shell.installPattern)
+        func matches(_ s: String) -> Bool { pattern.firstMatch(in: s, range: NSRange(s.startIndex..., in: s)) != nil }
+        XCTAssertTrue(matches("pnpm --dir app install"))
+        XCTAssertTrue(matches("/usr/bin/python3 -m pip install requests"))
+        XCTAssertFalse(matches("git commit -m \"fix npm install\""))
+        XCTAssertFalse(matches("tail -f /tmp/yarn add.log"))
+
+        let scanner = ClaudeScanner(home: home, now: now)
+        for rel in [".claude/CLAUDE.md", ".claude/agents/a.md", ".claude/commands/c.md",
+                    ".claude/hooks/h.sh", ".claude/rules/r.md", "Code/Live/CLAUDE.md"] {
+            XCTAssertTrue(scanner.isProtected(home + "/" + rel), rel)
+        }
+        XCTAssertEqual(Cleaner.parseFstrimBytes("/: 59.8 GiB (64209731584 bytes) trimmed on /dev/vda1\n/boot: 10 MiB (10485760 bytes) trimmed"), 64_220_217_344)
+        XCTAssertEqual(Cleaner.shortDockerID("sha256:abcdef0123456789"), "abcdef012345")
+    }
+
+    func testClaudeExtraCachesAndOldVersions() throws {
+        try write(".claude/paste-cache/old.txt", bytes: 4_000, daysOld: 30)
+        try write(".claude/paste-cache/new.txt", bytes: 4_000, daysOld: 1)
+        try write(".local/share/claude/versions/1.0.0", bytes: 50_000, daysOld: 30)
+        try write(".local/share/claude/versions/2.0.0", bytes: 50_000, daysOld: 1)
+        let items = scan()
+        let paste = try XCTUnwrap(items.first { $0.id.hasSuffix("/paste-cache") })
+        XCTAssertEqual(paste.paths.count, 1)
+        XCTAssertTrue(paste.paths[0].hasSuffix("old.txt"))
+        let versions = try XCTUnwrap(items.first { $0.id.hasSuffix("/versions") })
+        XCTAssertEqual(versions.paths.count, 1)
+        XCTAssertTrue(versions.paths[0].hasSuffix("1.0.0"), "newest version must be kept")
+    }
+
+    func testLinkedGitWorktreeDiscoveryAndRemoveCommand() throws {
+        let repo = home + "/Code/LinkedRepo"
+        let linkedWT = home + "/Code/LinkedRepo-wt-feature"
+        try fm.createDirectory(atPath: repo, withIntermediateDirectories: true)
+        try git(repo, "init")
+        try write("Code/LinkedRepo/file.txt", text: "hello")
+        try git(repo, "add", ".")
+        try git(repo, "commit", "-m", "init")
+        try git(repo, "worktree", "add", "-b", "feature", linkedWT)
+
+        let reports = ClaudeScanner(home: home, now: now).scanWorktrees(codeRoots: [home + "/Code"])
+        let found = try XCTUnwrap(reports.first { $0.name == "LinkedRepo-wt-feature" })
+        XCTAssertEqual(found.branch, "feature")
+        XCTAssertTrue(found.removeCommand.contains("git -C"))
+        XCTAssertTrue(found.removeCommand.contains("worktree remove"))
     }
 
     func testInstallBlocksPackageCachesOnly() {

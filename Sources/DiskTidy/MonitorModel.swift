@@ -4,7 +4,14 @@ import Observation
 import ServiceManagement
 import UserNotifications
 
-/// Reads free space every few seconds, checks alerts every five minutes and records folder sizes every hour.
+struct GrowthRow: Identifiable, Equatable {
+    let growth: Growth
+    let target: String?
+    var id: String { growth.id }
+}
+
+/// Reads free space every few seconds while visible (every minute in the background),
+/// checks alerts every five minutes and records folder sizes every hour.
 @MainActor
 @Observable
 final class MonitorModel {
@@ -12,25 +19,43 @@ final class MonitorModel {
     var history: [Snapshot] = []
     /// Simulator names by device folder, read off the main thread.
     var names: [String: String] = [:]
+    /// Cached growth rows for 24 h and 7 d, recomputed only when `history` changes.
+    private(set) var growth24h: [GrowthRow] = []
+    private(set) var growth7d: [GrowthRow] = []
     var measuring = false
     var startAtLogin = SMAppService.mainApp.status == .enabled
     var loginError: String?
     @ObservationIgnored private var previous: Int64?
     @ObservationIgnored private var anchor: Int64?
     @ObservationIgnored private var measureTask: Task<Void, Never>?
+    @ObservationIgnored private var visibleCount = 0
 
     var freeLabel: String { "\(Int((Double(free) / 1e9).rounded())) GB" }
+
+    func beginVisible() {
+        visibleCount += 1
+        free = FileStats.freeSpace(at: NSHomeDirectory())
+    }
+
+    func endVisible() {
+        visibleCount = max(0, visibleCount - 1)
+    }
+
+    func growthRows(days: Int) -> [GrowthRow] {
+        days == 7 ? growth7d : growth24h
+    }
 
     init() {
         // Notifications and login items need the bundled app, not `swift run`.
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
-        // The one reading the menu bar and the window both show, so they cannot disagree.
+        // Poll every 5 seconds while a window or menu popover is open, and every 60 seconds in the background.
         Task { [weak self] in
-            while self != nil {
-                try? await Task.sleep(for: .seconds(5))
-                self?.free = FileStats.freeSpace(at: NSHomeDirectory())
+            while let self {
+                let interval: Int = self.visibleCount > 0 ? 5 : 60
+                try? await Task.sleep(for: .seconds(interval))
+                self.free = FileStats.freeSpace(at: NSHomeDirectory())
             }
         }
         Task { [weak self] in
@@ -45,12 +70,15 @@ final class MonitorModel {
 
     private func tick() async {
         free = FileStats.freeSpace(at: NSHomeDirectory())
-        let result = Monitor.alerts(free: free, previous: previous, anchor: anchor)
+        let prefs = AppPreferences.load()
+        let result = Monitor.alerts(free: free, previous: previous, anchor: anchor,
+                                    lowLimit: prefs.lowFreeBytes, dropLimit: prefs.sharpDropBytes)
         previous = free
         anchor = result.anchor
         var messages = result.messages
         let lastSlow = UserDefaults.standard.double(forKey: "alerts.slowFall")
-        if Date().timeIntervalSince1970 - lastSlow >= 86400, let fall = Monitor.slowFall(history, free: free) {
+        if Date().timeIntervalSince1970 - lastSlow >= 86400,
+           let fall = Monitor.slowFall(history, free: free, threshold: prefs.slowDropBytes) {
             messages.append("Free space fell by \(Format.bytes(fall)) over the last day, to \(Format.bytes(free)).")
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "alerts.slowFall")
         }
@@ -88,28 +116,57 @@ final class MonitorModel {
     /// Brings the folder figures up to date after a removal. A measurement already running may have
     /// read what has since gone, so that case measures again.
     func forget(_ removed: [CleanupItem]) async {
+        let dockerCategories: Set<ItemCategory> = [.dockerImages, .dockerVolumes, .dockerBuildCache]
+        let touchedDocker = removed.contains { dockerCategories.contains($0.category) }
         if let running = measureTask {
             await running.value
             await measure()
         } else {
-            await use(Monitor.forget(removed, in: Monitor.historyFile()))
+            let updated = await Task.detached(priority: .utility) {
+                Monitor.forget(removed, in: Monitor.historyFile())
+            }.value
+            await use(updated)
+            if touchedDocker {
+                // Colima disk size changed via fstrim; refresh just the Colima disk folder figures.
+                let refreshed = await Task.detached(priority: .utility) {
+                    Monitor.refreshColimaDisks(in: Monitor.historyFile())
+                }.value
+                if !refreshed.isEmpty { await use(refreshed) }
+            }
         }
     }
 
     private func use(_ snapshots: [Snapshot]) async {
         history = snapshots
-        let paths = Array(snapshots.last?.sizes.keys ?? [:].keys)
-        names = await Task.detached {
+        let (g24, g7, resolvedNames) = await Task.detached(priority: .utility) {
+            func buildRows(days: Int) -> [GrowthRow] {
+                let window = Double(days) * 86400
+                let grown = Monitor.growth(snapshots, window: window)
+                let after = snapshots.last
+                let before = Monitor.base(snapshots, window: window)
+                return grown.map { g in
+                    var target: String?
+                    if let after, let before, let id = Monitor.itemID(behind: g.path, delta: g.delta, from: before, to: after) {
+                        target = id
+                    } else if g.path.contains("/.colima/") {
+                        target = AppModel.areaPrefix + Area.docker.rawValue
+                    }
+                    return GrowthRow(growth: g, target: target)
+                }
+            }
             let developer = DeveloperScanner()
             let devices = "/Library/Developer/CoreSimulator/Devices/"
             var out: [String: String] = [:]
-            for path in paths {
+            for path in snapshots.last?.sizes.keys ?? [:].keys {
                 guard let r = path.range(of: devices) else { continue }
                 let udid = String(path[r.upperBound...])
                 out[path] = developer.device(udid: udid)?.name ?? udid
             }
-            return out
+            return (buildRows(days: 1), buildRows(days: 7), out)
         }.value
+        growth24h = g24
+        growth7d = g7
+        names = resolvedNames
     }
 
     func setStartAtLogin(_ on: Bool) {
@@ -120,6 +177,19 @@ final class MonitorModel {
             loginError = error.localizedDescription
         }
         startAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    /// Gently reminds the user once per day when a known backup drive is mounted and >= 5 GB can be offloaded.
+    func notifyBackupDriveMounted(drive: ExternalDrive, eligibleBytes: Int64) {
+        let prefs = AppPreferences.load()
+        guard prefs.backupDriveReminder, eligibleBytes >= 5_000_000_000 else { return }
+        let key = "alerts.driveMount." + drive.url.path
+        let last = UserDefaults.standard.double(forKey: key)
+        guard Date().timeIntervalSince1970 - last >= 86400 else { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: key)
+        AppLog.monitor.info("Known backup drive mounted: \(drive.name, privacy: .public)")
+        notify("\(drive.name) is connected. You have \(Format.bytes(eligibleBytes)) of backup-recommended or Move only items ready to offload.",
+               id: "drive-mount-" + drive.name, cause: nil)
     }
 
     /// Sending again with the same id replaces the notification.

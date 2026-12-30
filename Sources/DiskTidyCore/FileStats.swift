@@ -47,25 +47,46 @@ public enum FileStats {
         #endif
     }
 
-    /// Walks a file or folder (without following links) and totals it.
+    /// Walks a file or folder (without following links) using POSIX `fts_open`
+    /// for minimal allocations and fast metadata traversal.
     public static func usage(of path: String) -> DiskUsage {
         var u = DiskUsage()
-        func add(_ i: Info) {
-            u.allocatedBytes += i.blocks
-            if i.isFile { u.apparentBytes += i.size; u.fileCount += 1 }
+        func addStat(_ st: stat) {
+            let type = st.st_mode & S_IFMT
+            let isDir = type == S_IFDIR
+            let isFile = type == S_IFREG
+            u.allocatedBytes += Int64(st.st_blocks) * 512
+            if isFile { u.apparentBytes += Int64(st.st_size); u.fileCount += 1 }
+            #if canImport(Darwin)
+            let a = Date(timeIntervalSince1970: TimeInterval(st.st_atimespec.tv_sec))
+            let m = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+            #else
+            let a = Date(timeIntervalSince1970: TimeInterval(st.st_atim.tv_sec))
+            let m = Date(timeIntervalSince1970: TimeInterval(st.st_mtim.tv_sec))
+            #endif
             // Folder access times change whenever a folder is listed (including by this scan), so only files count.
-            if !i.isDir, u.newestAccess.map({ i.atime > $0 }) ?? true { u.newestAccess = i.atime }
-            if u.newestModify.map({ i.mtime > $0 }) ?? true { u.newestModify = i.mtime }
+            if !isDir, u.newestAccess.map({ a > $0 }) ?? true { u.newestAccess = a }
+            if u.newestModify.map({ m > $0 }) ?? true { u.newestModify = m }
         }
-        guard let top = info(path) else { return u }
-        add(top)
-        guard top.isDir, let walker = FileManager.default.enumerator(atPath: path) else { return u }
-        // A pool per entry, or a large tree holds every path in memory until the walk ends.
-        var more = true
-        while more {
-            pooled {
-                guard let rel = walker.nextObject() as? String else { more = false; return }
-                if let i = info(path + "/" + rel) { add(i) }
+        guard let cPath = strdup(path) else { return u }
+        defer { free(cPath) }
+        var argv: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
+        guard let tree = argv.withUnsafeMutableBufferPointer({ buf in
+            fts_open(buf.baseAddress, FTS_PHYSICAL | FTS_NOCHDIR, nil)
+        }) else {
+            return u
+        }
+        defer { fts_close(tree) }
+        while let entry = fts_read(tree) {
+            let info = Int32(entry.pointee.fts_info)
+            switch info {
+            case FTS_D, FTS_F, FTS_SL, FTS_SLNONE, FTS_DEFAULT:
+                if let stp = entry.pointee.fts_statp {
+                    addStat(stp.pointee)
+                }
+            default:
+                // Skip FTS_DP (post-order directory revisit) and unreadable entries.
+                break
             }
         }
         return u
